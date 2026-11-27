@@ -68,3 +68,9 @@ python_modules/
 .venv/
 .venv-workers/
 __pycache__/
+
+# data/
+data/*
+!data/raw/
+data/raw/*
+!data/raw/.gitkeep
