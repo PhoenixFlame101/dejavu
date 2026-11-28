@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from math import pow
 from time import sleep
 from typing import NotRequired, TypedDict
 import typing
@@ -68,18 +69,23 @@ class BugzillaClient:
             except httpx.TransportError:
                 if attempt >= self.max_retries:
                     raise
-                sleep(float(min(2**attempt, 30)))
+                sleep(min(pow(2.0, attempt), 30.0))
                 continue
 
             if response.status_code in RETRYABLE_STATUS_CODES:
                 if attempt >= self.max_retries:
-                    response.raise_for_status()
-                retry_after: str | None = response.headers.get("Retry-After")
+                    _ = response.raise_for_status()
+                retry_after_value: object = typing.cast(
+                    object, response.headers.get("Retry-After")
+                )
+                retry_after: str | None = (
+                    retry_after_value if isinstance(retry_after_value, str) else None
+                )
                 delay: float = self._retry_delay(retry_after, attempt)
                 sleep(min(delay, 30.0))
                 continue
 
-            response.raise_for_status()
+            _ = response.raise_for_status()
             return response
 
         raise RuntimeError("Bugzilla request retry loop ended unexpectedly")
@@ -87,14 +93,14 @@ class BugzillaClient:
     @staticmethod
     def _retry_delay(retry_after: str | None, attempt: int) -> float:
         if retry_after is None:
-            return float(2**attempt)
+            return pow(2.0, attempt)
         try:
             return max(0.0, float(retry_after))
         except ValueError:
             try:
                 retry_at: datetime = parsedate_to_datetime(retry_after)
             except (TypeError, ValueError, OverflowError):
-                return float(2**attempt)
+                return pow(2.0, attempt)
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
             return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
@@ -134,19 +140,25 @@ class BugzillaClient:
                 },
             )
             try:
-                payload: object = response.json()
+                payload: object = typing.cast(object, response.json())
             except ValueError:
                 self.partial_response_count += 1
                 break
             page: list[object] = []
-            if isinstance(payload, dict) and isinstance(payload.get("bugs"), list):
-                page = typing.cast(list[object], payload["bugs"])
+            payload_mapping: Mapping[object, object] | None = _as_mapping(payload)
+            bugs_value: object = (
+                payload_mapping.get("bugs") if payload_mapping is not None else None
+            )
+            if isinstance(bugs_value, list):
+                page = typing.cast(list[object], typing.cast(object, bugs_value))
             else:
                 self.partial_response_count += 1
 
             for bug in page:
                 if isinstance(bug, dict):
-                    results.append(typing.cast(BugzillaBug, bug))
+                    results.append(
+                        typing.cast(BugzillaBug, typing.cast(object, bug))
+                    )
                 else:
                     self.partial_response_count += 1
             raw_page_count: int = len(page)
@@ -173,34 +185,54 @@ class BugzillaClient:
         )
         descriptions: dict[int, str] = {bug_id: "" for bug_id in ids}
         try:
-            payload: object = response.json()
+            payload: object = typing.cast(object, response.json())
         except ValueError:
             self.partial_response_count += 1
             return descriptions
-        if not isinstance(payload, dict) or not isinstance(payload.get("bugs"), dict):
+        payload_mapping: Mapping[object, object] | None = _as_mapping(payload)
+        bugs_value: object = (
+            payload_mapping.get("bugs") if payload_mapping is not None else None
+        )
+        bugs_mapping: Mapping[object, object] | None = _as_mapping(bugs_value)
+        if bugs_mapping is None:
             return descriptions
 
-        bugs: dict[object, object] = typing.cast(dict[object, object], payload["bugs"])
-        for raw_bug_id, raw_bug_comments in bugs.items():
+        for raw_bug_id, raw_bug_comments in bugs_mapping.items():
+            if not isinstance(raw_bug_id, str):
+                continue
             try:
                 bug_id: int = int(raw_bug_id)
             except (TypeError, ValueError):
                 continue
             if bug_id not in descriptions or not isinstance(raw_bug_comments, dict):
                 continue
-            comments: object = raw_bug_comments.get("comments")
+            bug_comments: Mapping[object, object] = typing.cast(
+                Mapping[object, object], raw_bug_comments
+            )
+            comments: object = bug_comments.get("comments")
             if not isinstance(comments, list):
                 continue
-            for comment in comments:
-                if (
-                    isinstance(comment, dict)
-                    and comment.get("count") == 0
-                    and isinstance(comment.get("text"), str)
-                ):
-                    descriptions[bug_id] = typing.cast(str, comment["text"])
+            comment_values: list[object] = typing.cast(
+                list[object], typing.cast(object, comments)
+            )
+            for raw_comment in comment_values:
+                comment_mapping: Mapping[object, object] | None = _as_mapping(
+                    raw_comment
+                )
+                if comment_mapping is None:
+                    continue
+                text: object = comment_mapping.get("text")
+                if comment_mapping.get("count") == 0 and isinstance(text, str):
+                    descriptions[bug_id] = text
                     break
 
         return descriptions
 
     def close(self) -> None:
         self.client.close()
+
+
+def _as_mapping(value: object) -> Mapping[object, object] | None:
+    if not isinstance(value, dict):
+        return None
+    return typing.cast(Mapping[object, object], typing.cast(object, value))

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TypeGuard, TypedDict
+import typing
 
 import httpx
 
@@ -201,12 +202,12 @@ def build_dataset(
     raw_duplicates: list[BugzillaBug] = client.search(
         product="Firefox",
         resolution="DUPLICATE",
-        creation_time="2024-01-01",
+        creation_time="2026-01-01",
         limit=query_count,
     )
     distractors: list[BugzillaBug] = client.search(
         product="Firefox",
-        creation_time="2023-01-01",
+        creation_time="2025-01-01",
         limit=distractor_count,
     )
 
@@ -370,13 +371,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args: argparse.Namespace = parse_args(argv)
+    query_count: int = typing.cast(int, args.query_count)
+    distractor_count: int = typing.cast(int, args.distractor_count)
+    batch_size: int = typing.cast(int, args.batch_size)
     client: BugzillaClient = BugzillaClient()
     try:
         result: IngestionResult = build_dataset(
             client,
-            query_count=args.query_count,
-            distractor_count=args.distractor_count,
-            batch_size=args.batch_size,
+            query_count=query_count,
+            distractor_count=distractor_count,
+            batch_size=batch_size,
         )
         write_jsonl(DATA_DIR / "corpus.jsonl", result.corpus)
         write_jsonl(DATA_DIR / "queries.jsonl", result.queries)

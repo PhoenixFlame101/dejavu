@@ -1,5 +1,5 @@
 import unittest
-from typing import cast
+import typing
 from unittest.mock import patch
 
 import httpx
@@ -29,7 +29,7 @@ def bug(
     value["resolution"] = resolution or ("DUPLICATE" if dupe_of is not None else "")
     if not complete:
         del value["component"]
-    return cast(BugzillaBug, value)
+    return typing.cast(BugzillaBug, typing.cast(object, value))
 
 class FakeBugzillaClient(BugzillaClient):
     def __init__(
@@ -39,10 +39,11 @@ class FakeBugzillaClient(BugzillaClient):
         target_bugs: list[BugzillaBug],
         descriptions: dict[int, str],
     ) -> None:
+        super().__init__(max_retries=0)
         self.duplicate_bugs: list[BugzillaBug] = duplicate_bugs
         self.distractors: list[BugzillaBug] = distractors
         self.bugs_by_id: dict[int, BugzillaBug] = {
-            cast(int, item["id"]): item
+            item["id"]: item
             for item in duplicate_bugs + distractors + target_bugs
             if "id" in item
         }
@@ -50,15 +51,18 @@ class FakeBugzillaClient(BugzillaClient):
         self.requested_descriptions: list[list[int]] = []
         self.partial_response_count: int = 0
 
+    @typing.override
     def search(self, *, page_size: int = 500, **params: str | int) -> list[BugzillaBug]:
         _ = page_size
         if params.get("resolution") == "DUPLICATE":
             return self.duplicate_bugs[: int(params.get("limit", len(self.duplicate_bugs)))]
         return self.distractors[: int(params.get("limit", len(self.distractors)))]
 
+    @typing.override
     def get_bugs(self, ids: list[int]) -> list[BugzillaBug]:
         return [self.bugs_by_id[bug_id] for bug_id in ids if bug_id in self.bugs_by_id]
 
+    @typing.override
     def get_descriptions(self, ids: list[int]) -> dict[int, str]:
         self.requested_descriptions.append(ids.copy())
         return {bug_id: self.descriptions[bug_id] for bug_id in ids if bug_id in self.descriptions}
@@ -72,7 +76,8 @@ class BugzillaClientTests(unittest.TestCase):
         ]
 
         def handler(request: httpx.Request) -> httpx.Response:
-            requested_offsets.append(request.url.params.get("offset"))
+            offset: object = typing.cast(object, request.url.params.get("offset"))
+            requested_offsets.append(offset if isinstance(offset, str) else None)
             return httpx.Response(200, json=payloads.pop(0))
 
         client: BugzillaClient = BugzillaClient(
@@ -84,13 +89,13 @@ class BugzillaClientTests(unittest.TestCase):
         finally:
             client.close()
 
-        self.assertEqual([1, 2, 3], [item["id"] for item in results])
+        self.assertEqual([1, 2, 3], [item.get("id") for item in results])
         self.assertEqual(["0", "2"], requested_offsets)
 
     def test_retries_rate_limit_and_tolerates_missing_comment_entries(self) -> None:
         attempts: list[int] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(_request: httpx.Request) -> httpx.Response:
             attempts.append(1)
             if len(attempts) == 1:
                 return httpx.Response(429, headers={"Retry-After": "0"})
@@ -128,6 +133,7 @@ class BugzillaClientTests(unittest.TestCase):
             [incomplete_target],
             {},
         )
+        self.addCleanup(client.close)
 
         resolutions = resolve_canonical_targets(
             [query],
@@ -170,6 +176,7 @@ class IngestionTests(unittest.TestCase):
             targets,
             descriptions,
         )
+        self.addCleanup(client.close)
 
         result = build_dataset(
             client,
@@ -200,7 +207,12 @@ class IngestionTests(unittest.TestCase):
         args = parse_args(
             ["--query-count", "12", "--distractor-count", "34", "--batch-size", "7"]
         )
-        self.assertEqual((12, 34, 7), (args.query_count, args.distractor_count, args.batch_size))
+        parsed_counts: tuple[int, int, int] = (
+            typing.cast(int, args.query_count),
+            typing.cast(int, args.distractor_count),
+            typing.cast(int, args.batch_size),
+        )
+        self.assertEqual((12, 34, 7), parsed_counts)
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()
