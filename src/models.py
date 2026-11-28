@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-
 @dataclass
 class BugReport:
     id: int
@@ -14,7 +13,6 @@ class BugReport:
     @property
     def text(self) -> str:
         return f"{self.title}\n\n{self.description}"
-
 
 @dataclass
 class DuplicateLabel:

@@ -5,7 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TypeGuard, TypedDict, cast
+from typing import TypeGuard, TypedDict
 
 import httpx
 
@@ -17,7 +17,6 @@ DEFAULT_QUERY_COUNT: int = 100
 DEFAULT_DISTRACTOR_COUNT: int = 1000
 DEFAULT_BATCH_SIZE: int = 50
 
-
 class CompleteBug(TypedDict):
     id: int
     summary: str
@@ -25,12 +24,10 @@ class CompleteBug(TypedDict):
     product: str
     component: str
 
-
 @dataclass
 class CanonicalResolution:
     target_id: int | None
     reason: str | None
-
 
 @dataclass
 class IngestionResult:
@@ -39,10 +36,8 @@ class IngestionResult:
     labels: list[DuplicateLabel]
     exclusions: dict[str, int]
 
-
 def is_bug_id(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
 
 def is_complete_bug(bug: BugzillaBug) -> TypeGuard[CompleteBug]:
     return (
@@ -52,7 +47,6 @@ def is_complete_bug(bug: BugzillaBug) -> TypeGuard[CompleteBug]:
         and isinstance(bug.get("product"), str)
         and isinstance(bug.get("component"), str)
     )
-
 
 def normalize(
     bug: CompleteBug,
@@ -67,7 +61,6 @@ def normalize(
         created_at=datetime.fromisoformat(bug["creation_time"]),
     )
 
-
 def write_jsonl(
     path: Path,
     records: Iterable[BugReport | DuplicateLabel],
@@ -79,22 +72,18 @@ def write_jsonl(
                 json.dumps(asdict(record), default=str, ensure_ascii=False) + "\n"
             )
 
-
 def chunks(items: list[int], size: int = DEFAULT_BATCH_SIZE) -> Iterable[list[int]]:
     if size <= 0:
         raise ValueError("batch size must be positive")
     for index in range(0, len(items), size):
         yield items[index : index + size]
 
-
 def _bug_id(bug: BugzillaBug) -> int | None:
     value: object = bug.get("id")
     return value if is_bug_id(value) else None
 
-
 def _is_duplicate(bug: BugzillaBug) -> bool:
     return "dupe_of" in bug and bug.get("dupe_of") is not None
-
 
 def resolve_canonical_targets(
     duplicate_bugs: Sequence[BugzillaBug],
@@ -193,7 +182,6 @@ def resolve_canonical_targets(
         pending = next_pending
 
     return resolutions
-
 
 def build_dataset(
     client: BugzillaClient,
@@ -344,20 +332,17 @@ def build_dataset(
         exclusions=dict(sorted(exclusions.items())),
     )
 
-
 def _positive_int(value: str) -> int:
     parsed: int = int(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError("value must be a positive integer")
     return parsed
 
-
 def _non_negative_int(value: str) -> int:
     parsed: int = int(value)
     if parsed < 0:
         raise argparse.ArgumentTypeError("value must not be negative")
     return parsed
-
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
@@ -382,7 +367,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="number of bug IDs per detail or comment request (default: %(default)s)",
     )
     return parser.parse_args(argv)
-
 
 def main(argv: Sequence[str] | None = None) -> None:
     args: argparse.Namespace = parse_args(argv)
@@ -409,7 +393,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("  none")
     finally:
         client.close()
-
 
 if __name__ == "__main__":
     main()

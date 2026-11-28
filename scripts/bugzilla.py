@@ -2,7 +2,8 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from time import sleep
-from typing import NotRequired, TypedDict, cast
+from typing import NotRequired, TypedDict
+import typing
 
 import httpx
 
@@ -17,8 +18,9 @@ FIELDS: str = ",".join(
         "resolution",
     ]
 )
-RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
-
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset(
+    {408, 429, 500, 502, 503, 504}
+)
 
 class BugzillaBug(TypedDict):
     id: NotRequired[int]
@@ -29,19 +31,15 @@ class BugzillaBug(TypedDict):
     component: NotRequired[str]
     resolution: NotRequired[str]
 
-
 class BugComment(TypedDict, total=False):
     text: str
     count: int
 
-
 class BugComments(TypedDict, total=False):
     comments: list[BugComment]
 
-
 class BugzillaCommentsResponse(TypedDict, total=False):
     bugs: dict[str, BugComments]
-
 
 class BugzillaClient:
     def __init__(
@@ -142,13 +140,13 @@ class BugzillaClient:
                 break
             page: list[object] = []
             if isinstance(payload, dict) and isinstance(payload.get("bugs"), list):
-                page = cast(list[object], payload["bugs"])
+                page = typing.cast(list[object], payload["bugs"])
             else:
                 self.partial_response_count += 1
 
             for bug in page:
                 if isinstance(bug, dict):
-                    results.append(cast(BugzillaBug, bug))
+                    results.append(typing.cast(BugzillaBug, bug))
                 else:
                     self.partial_response_count += 1
             raw_page_count: int = len(page)
@@ -182,7 +180,7 @@ class BugzillaClient:
         if not isinstance(payload, dict) or not isinstance(payload.get("bugs"), dict):
             return descriptions
 
-        bugs: dict[object, object] = cast(dict[object, object], payload["bugs"])
+        bugs: dict[object, object] = typing.cast(dict[object, object], payload["bugs"])
         for raw_bug_id, raw_bug_comments in bugs.items():
             try:
                 bug_id: int = int(raw_bug_id)
@@ -199,7 +197,7 @@ class BugzillaClient:
                     and comment.get("count") == 0
                     and isinstance(comment.get("text"), str)
                 ):
-                    descriptions[bug_id] = cast(str, comment["text"])
+                    descriptions[bug_id] = typing.cast(str, comment["text"])
                     break
 
         return descriptions

@@ -7,7 +7,6 @@ import httpx
 from scripts.bugzilla import BugzillaBug, BugzillaClient
 from scripts.ingest import build_dataset, parse_args, resolve_canonical_targets
 
-
 def bug(
     bug_id: int,
     *,
@@ -31,7 +30,6 @@ def bug(
     if not complete:
         del value["component"]
     return cast(BugzillaBug, value)
-
 
 class FakeBugzillaClient(BugzillaClient):
     def __init__(
@@ -64,7 +62,6 @@ class FakeBugzillaClient(BugzillaClient):
     def get_descriptions(self, ids: list[int]) -> dict[int, str]:
         self.requested_descriptions.append(ids.copy())
         return {bug_id: self.descriptions[bug_id] for bug_id in ids if bug_id in self.descriptions}
-
 
 class BugzillaClientTests(unittest.TestCase):
     def test_search_paginates_and_respects_total_limit(self) -> None:
@@ -142,7 +139,6 @@ class BugzillaClientTests(unittest.TestCase):
         self.assertEqual("partial_bug_response", resolutions[1].reason)
         self.assertIsNone(resolutions[1].target_id)
 
-
 class IngestionTests(unittest.TestCase):
     def test_resolves_chains_and_excludes_invalid_or_unusable_records(self) -> None:
         queries: list[BugzillaBug] = [
@@ -205,7 +201,6 @@ class IngestionTests(unittest.TestCase):
             ["--query-count", "12", "--distractor-count", "34", "--batch-size", "7"]
         )
         self.assertEqual((12, 34, 7), (args.query_count, args.distractor_count, args.batch_size))
-
 
 if __name__ == "__main__":
     unittest.main()
