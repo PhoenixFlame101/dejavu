@@ -1,46 +1,23 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from math import pow
 from time import sleep
-from typing import NotRequired, TypedDict
 import typing
 
 import httpx
 
-FIELDS: str = ",".join(
-    [
-        "id",
-        "summary",
-        "dupe_of",
-        "creation_time",
-        "product",
-        "component",
-        "resolution",
-    ]
-)
-RETRYABLE_STATUS_CODES: frozenset[int] = frozenset(
-    {408, 429, 500, 502, 503, 504}
-)
+FIELDS = "id,summary,description,dupe_of"
+DEFAULT_PAGE_SIZE = 500
+MAX_RETRY_DELAY = 30.0
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
-class BugzillaBug(TypedDict):
-    id: NotRequired[int]
-    summary: NotRequired[str]
-    dupe_of: NotRequired[int]
-    creation_time: NotRequired[str]
-    product: NotRequired[str]
-    component: NotRequired[str]
-    resolution: NotRequired[str]
 
-class BugComment(TypedDict, total=False):
-    text: str
-    count: int
+class BugzillaBug(typing.TypedDict):
+    id: int
+    summary: str
+    description: str
+    dupe_of: typing.NotRequired[int]
 
-class BugComments(TypedDict, total=False):
-    comments: list[BugComment]
-
-class BugzillaCommentsResponse(TypedDict, total=False):
-    bugs: dict[str, BugComments]
 
 class BugzillaClient:
     def __init__(
@@ -52,187 +29,145 @@ class BugzillaClient:
         self.client: httpx.Client = httpx.Client(
             base_url="https://bugzilla.mozilla.org/rest/",
             timeout=60,
-            transport=transport or httpx.HTTPTransport(retries=0),
+            transport=transport,
         )
         self.max_retries: int = max(0, max_retries)
-        self.partial_response_count: int = 0
 
-    def _get(
-        self,
-        path: str,
-        *,
-        params: Mapping[str, str | int] | None = None,
-    ) -> httpx.Response:
-        for attempt in range(self.max_retries + 1):
+    def _get(self, path: str, *, params: Mapping[str, str | int]) -> httpx.Response:
+        attempt = 0
+        while True:
             try:
-                response: httpx.Response = self.client.get(path, params=params)
+                response = self.client.get(path, params=params)
             except httpx.TransportError:
                 if attempt >= self.max_retries:
                     raise
-                sleep(min(pow(2.0, attempt), 30.0))
-                continue
+                delay = self._retry_delay(None, attempt)
+            else:
+                if (
+                    attempt >= self.max_retries
+                    or response.status_code not in RETRYABLE_STATUS_CODES
+                ):
+                    return response.raise_for_status()
 
-            if response.status_code in RETRYABLE_STATUS_CODES:
-                if attempt >= self.max_retries:
-                    _ = response.raise_for_status()
-                retry_after_value: object = typing.cast(
-                    object, response.headers.get("Retry-After")
-                )
-                retry_after: str | None = (
-                    retry_after_value if isinstance(retry_after_value, str) else None
-                )
-                delay: float = self._retry_delay(retry_after, attempt)
-                sleep(min(delay, 30.0))
-                continue
+                retry_after = typing.cast(str | None, response.headers.get("Retry-After"))
+                delay = self._retry_delay(retry_after, attempt)
+                if delay > MAX_RETRY_DELAY:
+                    return response.raise_for_status()
 
-            _ = response.raise_for_status()
-            return response
-
-        raise RuntimeError("Bugzilla request retry loop ended unexpectedly")
+            sleep(delay)
+            attempt += 1
 
     @staticmethod
     def _retry_delay(retry_after: str | None, attempt: int) -> float:
+        backoff = min(2.0 ** min(attempt, 5), MAX_RETRY_DELAY)
         if retry_after is None:
-            return pow(2.0, attempt)
+            return backoff
+        if retry_after.isascii() and retry_after.isdecimal():
+            return float(retry_after)
         try:
-            return max(0.0, float(retry_after))
-        except ValueError:
-            try:
-                retry_at: datetime = parsedate_to_datetime(retry_after)
-            except (TypeError, ValueError, OverflowError):
-                return pow(2.0, attempt)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+            retry_at = parsedate_to_datetime(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            return backoff
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
 
     def search(
         self,
         *,
-        page_size: int = 500,
-        **params: str | int,
+        limit: int,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        duplicates_only: bool = False,
+        **filters: str | int,
     ) -> list[BugzillaBug]:
-        """Retrieve a complete search result using Bugzilla's limit/offset API."""
+        """Fetch up to limit complete, unique bugs in ascending ID order."""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
         if page_size <= 0:
             raise ValueError("page_size must be positive")
-
-        raw_limit: str | int | None = params.pop("limit", None)
-        raw_offset: str | int = params.pop("offset", 0)
-        total_limit: int | None = int(raw_limit) if raw_limit is not None else None
-        offset: int = int(raw_offset)
-        if total_limit is not None and total_limit <= 0:
-            return []
+        if duplicates_only:
+            filters["resolution"] = "DUPLICATE"
 
         results: list[BugzillaBug] = []
-        fetched_count: int = 0
-
-        while total_limit is None or fetched_count < total_limit:
-            current_page_size: int = page_size
-            if total_limit is not None:
-                current_page_size = min(page_size, total_limit - fetched_count)
-
-            response: httpx.Response = self._get(
+        seen_ids: set[int] = set()
+        offset = 0
+        while len(results) < limit:
+            response = self._get(
                 "bug",
                 params={
-                    **params,
+                    **filters,
                     "include_fields": FIELDS,
-                    "limit": current_page_size,
+                    "order": "bug_id ASC",
+                    "limit": min(page_size, limit - len(results)),
                     "offset": offset,
                 },
             )
             try:
-                payload: object = typing.cast(object, response.json())
-            except ValueError:
-                self.partial_response_count += 1
+                payload = typing.cast(object, response.json())
+            except ValueError as error:
+                raise httpx.DecodingError(
+                    f"Invalid Bugzilla JSON at offset {offset}", request=response.request
+                ) from error
+            envelope = _as_mapping(payload)
+            page = envelope.get("bugs") if envelope is not None else None
+            if not isinstance(page, list):
+                raise httpx.DecodingError(
+                    f"Expected a Bugzilla bugs array at offset {offset}",
+                    request=response.request,
+                )
+            if not page:
                 break
-            page: list[object] = []
-            payload_mapping: Mapping[object, object] | None = _as_mapping(payload)
-            bugs_value: object = (
-                payload_mapping.get("bugs") if payload_mapping is not None else None
-            )
-            if isinstance(bugs_value, list):
-                page = typing.cast(list[object], typing.cast(object, bugs_value))
-            else:
-                self.partial_response_count += 1
 
-            for bug in page:
-                if isinstance(bug, dict):
-                    results.append(
-                        typing.cast(BugzillaBug, typing.cast(object, bug))
-                    )
-                else:
-                    self.partial_response_count += 1
-            raw_page_count: int = len(page)
-            fetched_count += raw_page_count
-            offset += raw_page_count
-
-            if raw_page_count < current_page_size:
-                break
+            rows = typing.cast(list[object], page)
+            offset += len(rows)
+            for row in rows:
+                bug = _parse_bug(row)
+                if bug is None or bug["id"] in seen_ids:
+                    continue
+                if duplicates_only and "dupe_of" not in bug:
+                    continue
+                seen_ids.add(bug["id"])
+                results.append(bug)
+                if len(results) == limit:
+                    return results
 
         return results
-
-    def get_bugs(self, ids: list[int]) -> list[BugzillaBug]:
-        if not ids:
-            return []
-        return self.search(id=",".join(map(str, ids)), limit=len(ids), page_size=len(ids))
-
-    def get_descriptions(self, ids: list[int]) -> dict[int, str]:
-        if not ids:
-            return {}
-
-        response: httpx.Response = self._get(
-            f"bug/{ids[0]}/comment",
-            params={"ids": ",".join(map(str, ids[1:]))},
-        )
-        descriptions: dict[int, str] = {bug_id: "" for bug_id in ids}
-        try:
-            payload: object = typing.cast(object, response.json())
-        except ValueError:
-            self.partial_response_count += 1
-            return descriptions
-        payload_mapping: Mapping[object, object] | None = _as_mapping(payload)
-        bugs_value: object = (
-            payload_mapping.get("bugs") if payload_mapping is not None else None
-        )
-        bugs_mapping: Mapping[object, object] | None = _as_mapping(bugs_value)
-        if bugs_mapping is None:
-            return descriptions
-
-        for raw_bug_id, raw_bug_comments in bugs_mapping.items():
-            if not isinstance(raw_bug_id, str):
-                continue
-            try:
-                bug_id: int = int(raw_bug_id)
-            except (TypeError, ValueError):
-                continue
-            if bug_id not in descriptions or not isinstance(raw_bug_comments, dict):
-                continue
-            bug_comments: Mapping[object, object] = typing.cast(
-                Mapping[object, object], raw_bug_comments
-            )
-            comments: object = bug_comments.get("comments")
-            if not isinstance(comments, list):
-                continue
-            comment_values: list[object] = typing.cast(
-                list[object], typing.cast(object, comments)
-            )
-            for raw_comment in comment_values:
-                comment_mapping: Mapping[object, object] | None = _as_mapping(
-                    raw_comment
-                )
-                if comment_mapping is None:
-                    continue
-                text: object = comment_mapping.get("text")
-                if comment_mapping.get("count") == 0 and isinstance(text, str):
-                    descriptions[bug_id] = text
-                    break
-
-        return descriptions
 
     def close(self) -> None:
         self.client.close()
 
 
-def _as_mapping(value: object) -> Mapping[object, object] | None:
-    if not isinstance(value, dict):
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, dict):
+        return typing.cast(Mapping[str, object], value)
+    return None
+
+
+def _parse_bug(value: object) -> BugzillaBug | None:
+    row = _as_mapping(value)
+    if row is None:
         return None
-    return typing.cast(Mapping[object, object], typing.cast(object, value))
+
+    bug_id = row.get("id")
+    summary = row.get("summary")
+    description = row.get("description")
+    if (
+        not isinstance(bug_id, int)
+        or isinstance(bug_id, bool)
+        or bug_id <= 0
+        or not isinstance(summary, str)
+        or not summary.strip()
+        or not isinstance(description, str)
+        or not description.strip()
+    ):
+        return None
+    bug: BugzillaBug = {"id": bug_id, "summary": summary, "description": description}
+    target = row.get("dupe_of")
+    if (
+        isinstance(target, int)
+        and not isinstance(target, bool)
+        and target > 0
+        and target != bug_id
+    ):
+        bug["dupe_of"] = target
+    return bug

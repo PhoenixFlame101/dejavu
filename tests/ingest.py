@@ -1,218 +1,180 @@
-import unittest
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import typing
+import unittest
 from unittest.mock import patch
 
 import httpx
 
 from scripts.bugzilla import BugzillaBug, BugzillaClient
-from scripts.ingest import build_dataset, parse_args, resolve_canonical_targets
+from scripts.ingest import main, parse_args
 
-def bug(
-    bug_id: int,
-    *,
-    created: str = "2023-01-01T00:00:00Z",
-    dupe_of: int | None = None,
-    product: str = "Firefox",
-    component: str = "General",
-    complete: bool = True,
-    resolution: str | None = None,
-) -> BugzillaBug:
-    value: dict[str, object] = {
+
+def bug(bug_id: int) -> BugzillaBug:
+    return {
         "id": bug_id,
         "summary": f"Bug {bug_id}",
-        "creation_time": created,
-        "product": product,
-        "component": component,
+        "description": f"Description {bug_id}",
     }
-    if dupe_of is not None:
-        value["dupe_of"] = dupe_of
-    value["resolution"] = resolution or ("DUPLICATE" if dupe_of is not None else "")
-    if not complete:
-        del value["component"]
-    return typing.cast(BugzillaBug, typing.cast(object, value))
 
-class FakeBugzillaClient(BugzillaClient):
-    def __init__(
-        self,
-        duplicate_bugs: list[BugzillaBug],
-        distractors: list[BugzillaBug],
-        target_bugs: list[BugzillaBug],
-        descriptions: dict[int, str],
-    ) -> None:
-        super().__init__(max_retries=0)
-        self.duplicate_bugs: list[BugzillaBug] = duplicate_bugs
-        self.distractors: list[BugzillaBug] = distractors
-        self.bugs_by_id: dict[int, BugzillaBug] = {
-            item["id"]: item
-            for item in duplicate_bugs + distractors + target_bugs
-            if "id" in item
-        }
-        self.descriptions: dict[int, str] = descriptions
-        self.requested_descriptions: list[list[int]] = []
-        self.partial_response_count: int = 0
-
-    @typing.override
-    def search(self, *, page_size: int = 500, **params: str | int) -> list[BugzillaBug]:
-        _ = page_size
-        if params.get("resolution") == "DUPLICATE":
-            return self.duplicate_bugs[: int(params.get("limit", len(self.duplicate_bugs)))]
-        return self.distractors[: int(params.get("limit", len(self.distractors)))]
-
-    @typing.override
-    def get_bugs(self, ids: list[int]) -> list[BugzillaBug]:
-        return [self.bugs_by_id[bug_id] for bug_id in ids if bug_id in self.bugs_by_id]
-
-    @typing.override
-    def get_descriptions(self, ids: list[int]) -> dict[int, str]:
-        self.requested_descriptions.append(ids.copy())
-        return {bug_id: self.descriptions[bug_id] for bug_id in ids if bug_id in self.descriptions}
 
 class BugzillaClientTests(unittest.TestCase):
-    def test_search_paginates_and_respects_total_limit(self) -> None:
-        requested_offsets: list[str | None] = []
-        payloads: list[dict[str, list[dict[str, object]]]] = [
-            {"bugs": [{"id": 1}, {"id": 2}]},
-            {"bugs": [{"id": 3}]},
+    def client(
+        self, handler: Callable[[httpx.Request], httpx.Response], *, max_retries: int = 0
+    ) -> BugzillaClient:
+        client = BugzillaClient(
+            transport=httpx.MockTransport(handler), max_retries=max_retries
+        )
+        self.addCleanup(client.close)
+        return client
+
+    def test_search_counts_usable_unique_bugs_and_advances_by_raw_rows(self) -> None:
+        pages: list[list[object]] = [
+            [bug(1), {"id": True, "summary": "Summary", "description": "Description"}],
+            [bug(1), {**bug(2), "description": " "}],
+            [bug(4), {"id": 3}],
+            [bug(5)],
         ]
+        requests: list[httpx.QueryParams] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            offset: object = typing.cast(object, request.url.params.get("offset"))
-            requested_offsets.append(offset if isinstance(offset, str) else None)
-            return httpx.Response(200, json=payloads.pop(0))
+            self.assertEqual("/rest/bug", request.url.path)
+            requests.append(request.url.params)
+            return httpx.Response(200, json={"bugs": pages.pop(0)})
 
-        client: BugzillaClient = BugzillaClient(
-            transport=httpx.MockTransport(handler),
-            max_retries=0,
-        )
-        try:
-            results: list[BugzillaBug] = client.search(limit=3, page_size=2)
-        finally:
-            client.close()
+        results = self.client(handler).search(product="Firefox", limit=3, page_size=3)
 
-        self.assertEqual([1, 2, 3], [item.get("id") for item in results])
-        self.assertEqual(["0", "2"], requested_offsets)
+        self.assertEqual([bug(1), bug(4), bug(5)], results)
+        self.assertEqual(["0", "2", "4", "6"], [params["offset"] for params in requests])
+        self.assertEqual(["3", "2", "2", "1"], [params["limit"] for params in requests])
+        for params in requests:
+            self.assertEqual("Firefox", params["product"])
+            self.assertEqual("bug_id ASC", params["order"])
+            self.assertEqual("id,summary,description,dupe_of", params["include_fields"])
 
-    def test_retries_rate_limit_and_tolerates_missing_comment_entries(self) -> None:
-        attempts: list[int] = []
+    def test_malformed_page_fails_instead_of_returning_partial_results(self) -> None:
+        for invalid_body in (b"<html>", b'{"bugs": {}}'):
+            with self.subTest(invalid_body=invalid_body):
+                responses = [
+                    httpx.Response(200, json={"bugs": [bug(1)]}),
+                    httpx.Response(200, content=invalid_body),
+                ]
+
+                def handler(_request: httpx.Request) -> httpx.Response:
+                    return responses.pop(0)
+
+                with self.assertRaisesRegex(httpx.DecodingError, "offset 1"):
+                    _ = self.client(handler).search(limit=2)
+
+    def test_retries_transient_http_errors(self) -> None:
+        responses = [
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(503, headers={"Retry-After": "0"}),
+            httpx.Response(200, json={"bugs": [bug(1)]}),
+        ]
 
         def handler(_request: httpx.Request) -> httpx.Response:
-            attempts.append(1)
-            if len(attempts) == 1:
-                return httpx.Response(429, headers={"Retry-After": "0"})
-            if len(attempts) == 2:
-                return httpx.Response(503, headers={"Retry-After": "0"})
-            return httpx.Response(
-                200,
-                json={
-                    "bugs": {
-                        "1": {"comments": [{"count": 0, "text": "first report"}]},
-                        "2": {"comments": []},
-                    }
-                },
-            )
+            return responses.pop(0)
 
-        client: BugzillaClient = BugzillaClient(
-            transport=httpx.MockTransport(handler),
-            max_retries=2,
-        )
-        try:
-            with patch("scripts.bugzilla.sleep"):
-                descriptions: dict[int, str] = client.get_descriptions([1, 2, 3])
-        finally:
-            client.close()
+        with patch("scripts.bugzilla.sleep") as wait:
+            results = self.client(handler, max_retries=2).search(limit=1)
 
-        self.assertEqual(3, len(attempts))
-        self.assertEqual({1: "first report", 2: "", 3: ""}, descriptions)
+        self.assertEqual([bug(1)], results)
+        self.assertEqual(2, wait.call_count)
 
-    def test_duplicate_target_with_missing_link_is_not_treated_as_canonical(self) -> None:
-        query: BugzillaBug = bug(1, dupe_of=2)
-        incomplete_target: BugzillaBug = bug(2, resolution="DUPLICATE")
-        client: FakeBugzillaClient = FakeBugzillaClient(
-            [query],
-            [],
-            [incomplete_target],
-            {},
-        )
-        self.addCleanup(client.close)
+    def test_retry_after_beyond_budget_surfaces_http_error(self) -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, headers={"Retry-After": "60"})
 
-        resolutions = resolve_canonical_targets(
-            [query],
-            {1: query},
-            client,
-            batch_size=2,
-        )
+        with patch("scripts.bugzilla.sleep") as wait:
+            with self.assertRaises(httpx.HTTPStatusError):
+                _ = self.client(handler, max_retries=2).search(limit=1)
+        wait.assert_not_called()
 
-        self.assertEqual("partial_bug_response", resolutions[1].reason)
-        self.assertIsNone(resolutions[1].target_id)
 
 class IngestionTests(unittest.TestCase):
-    def test_resolves_chains_and_excludes_invalid_or_unusable_records(self) -> None:
-        queries: list[BugzillaBug] = [
-            bug(100, created="2024-02-01T00:00:00Z", dupe_of=200),
-            bug(101, created="2024-02-02T00:00:00Z", dupe_of=102),
-            bug(103, created="2024-02-03T00:00:00Z", dupe_of=999),
-            bug(104, created="2024-02-04T00:00:00Z", dupe_of=105),
-            bug(106, created="2024-02-05T00:00:00Z", dupe_of=107),
-            bug(108, created="2024-02-06T00:00:00Z", dupe_of=110, complete=False),
-            bug(109, created="2024-02-07T00:00:00Z", dupe_of=111),
-        ]
-        distractors: list[BugzillaBug] = [bug(500), bug(100)]
-        targets: list[BugzillaBug] = [
-            bug(102, dupe_of=101),
-            bug(105, created="2025-01-01T00:00:00Z", product="Core", component="DOM"),
-            bug(107, product="Toolkit", component="Places"),
-            bug(110, product="Core", component="Networking"),
-            bug(111, product="Toolkit", component="General"),
-            bug(200, dupe_of=300),
-            bug(300, created="2020-01-01T00:00:00Z", product="Core", component="DOM"),
-        ]
-        descriptions: dict[int, str] = {
-            bug_id: f"Description {bug_id}"
-            for bug_id in [100, 101, 103, 104, 106, 108, 105, 110, 111, 300, 500]
-        }
-        client: FakeBugzillaClient = FakeBugzillaClient(
-            queries,
-            distractors,
-            targets,
-            descriptions,
-        )
-        self.addCleanup(client.close)
-
-        result = build_dataset(
-            client,
-            query_count=7,
-            distractor_count=2,
-            batch_size=3,
-        )
-
-        self.assertEqual([(100, 300)], [(label.query_id, label.target_id) for label in result.labels])
-        corpus_ids: set[int] = {report.id for report in result.corpus}
-        query_ids: set[int] = {report.id for report in result.queries}
-        self.assertTrue({300, 500, 105, 110, 111}.issubset(corpus_ids))
-        self.assertEqual({100}, query_ids)
-        self.assertTrue(query_ids.isdisjoint(corpus_ids))
-        self.assertEqual(
-            {
-                "duplicate_cycle": 1,
-                "inaccessible_target": 1,
-                "missing_description": 2,
-                "partial_bug_response": 1,
-                "target_created_after_query": 1,
-            },
-            result.exclusions,
-        )
-        self.assertTrue(all(len(batch) <= 3 for batch in client.requested_descriptions))
-
     def test_cli_counts_are_configurable(self) -> None:
+        defaults = parse_args([])
+        self.assertEqual(10_000, typing.cast(int, defaults.limit))
+        self.assertEqual(500, typing.cast(int, defaults.duplicate_count))
         args = parse_args(
-            ["--query-count", "12", "--distractor-count", "34", "--batch-size", "7"]
+            ["--limit", "12000", "--page-size", "100", "--duplicate-count", "0"]
         )
-        parsed_counts: tuple[int, int, int] = (
-            typing.cast(int, args.query_count),
-            typing.cast(int, args.distractor_count),
-            typing.cast(int, args.batch_size),
-        )
-        self.assertEqual((12, 34, 7), parsed_counts)
+        self.assertEqual(12_000, typing.cast(int, args.limit))
+        self.assertEqual(100, typing.cast(int, args.page_size))
+        self.assertEqual(0, typing.cast(int, args.duplicate_count))
+
+    def test_cli_writes_corpus_and_reports_exhaustion(self) -> None:
+        offsets: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            offsets.append(request.url.params["offset"])
+            return httpx.Response(200, json={"bugs": [bug(1)] if len(offsets) == 1 else []})
+
+        client = BugzillaClient(transport=httpx.MockTransport(handler))
+        self.addCleanup(client.close)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "data" / "corpus.jsonl"
+            stdout = StringIO()
+            with (
+                patch("scripts.ingest.CORPUS_PATH", path),
+                patch("scripts.ingest.BugzillaClient", return_value=client),
+                redirect_stdout(stdout),
+            ):
+                main(["--limit", "2", "--duplicate-count", "0"])
+
+            output = [
+                typing.cast(object, json.loads(line))
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([bug(1)], output)
+            self.assertEqual(["0", "1"], offsets)
+            self.assertIn("1 total, 0 marked duplicate", stdout.getvalue())
+            self.assertIn("ran out after 1 of 2 requested bugs", stdout.getvalue())
+            self.assertEqual([path], list(path.parent.iterdir()))
+
+    def test_cli_tops_up_duplicate_count_with_unique_linked_bugs(self) -> None:
+        original_duplicate: BugzillaBug = {**bug(2), "dupe_of": 1}
+        added_duplicate: BugzillaBug = {**bug(4), "dupe_of": 1}
+        general_rows = [bug(1), original_duplicate]
+        duplicate_rows: list[object] = [original_duplicate, bug(3), added_duplicate]
+        duplicate_offsets: list[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            params = request.url.params
+            if "resolution" not in params:
+                return httpx.Response(200, json={"bugs": general_rows})
+            self.assertEqual("DUPLICATE", params["resolution"])
+            offset = int(params["offset"])
+            duplicate_offsets.append(offset)
+            return httpx.Response(
+                200, json={"bugs": duplicate_rows[offset : offset + int(params["limit"])]}
+            )
+
+        client = BugzillaClient(transport=httpx.MockTransport(handler))
+        self.addCleanup(client.close)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "corpus.jsonl"
+            stdout = StringIO()
+            with (
+                patch("scripts.ingest.CORPUS_PATH", path),
+                patch("scripts.ingest.BugzillaClient", return_value=client),
+                redirect_stdout(stdout),
+            ):
+                main(["--limit", "2", "--duplicate-count", "2"])
+
+            output = [
+                typing.cast(object, json.loads(line))
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual([bug(1), original_duplicate, added_duplicate], output)
+            self.assertEqual([0, 2], duplicate_offsets)
+            self.assertIn("3 total, 2 marked duplicate", stdout.getvalue())
+
 
 if __name__ == "__main__":
     _ = unittest.main()
